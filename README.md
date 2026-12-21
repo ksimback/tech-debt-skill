@@ -18,7 +18,7 @@ This skill is opinionated about avoiding that failure mode. Three design choices
 
 **File:line citations on every finding.** A finding without a citation is unfalsifiable, and unfalsifiable findings don't get fixed. The skill rejects vague claims like "the code generally..." and requires `path/to/file.ext:LINE` on every concrete finding.
 
-**A required "looks bad but is actually fine" section.** This is the single biggest separator between a real audit and a checklist regurgitation. Forcing the model to surface calls it considered making and chose not to is what catches shallow analysis. If that section comes back empty, the audit didn't look hard enough.
+**A required "looks bad but is actually fine" section.** This is the single biggest separator between a real audit and a checklist regurgitation. Forcing the model to surface calls it considered making and chose not to is what catches shallow analysis. An empty one is a sign of a shallow audit.
 
 The skill also explicitly forbids recommending rewrites, forbids padding categories with filler, and produces a persistent artifact (`TECH_DEBT_AUDIT.md`) you can commit and track over time.
 
@@ -28,18 +28,19 @@ Claude Code ships several skills that touch this space. None of them do what a d
 
 | Built-in | What it does | Why it's not a debt audit |
 |----------|--------------|----------------------------|
-| `/review` | PR-style code review of changes | Diff-scoped. Useful before merging a branch, not useful when you've inherited 80k LOC and want to know what's rotten. |
-| `/simplify` | Reduces over-engineered code in a specific area | Tactical, not architectural. Doesn't survey, doesn't cite, doesn't produce an artifact. |
-| `/debug` | Targets a specific failure or unexpected behavior | Reactive. You point it at a known problem; an audit's job is to *find* the problems. |
-| `/loop`, `/batch` | Workflow primitives for repeated or grouped tasks | Orchestration, not analysis. |
+| `/code-review` (alias `/review`) | Finds correctness bugs in a diff, PR, branch, or path | Looks for bugs, mostly in changes. An audit asks what makes the whole codebase slow and risky to change. |
+| `/simplify` | Finds cleanups in changed code and applies them | Tactical, and it edits. Doesn't survey the repo or leave a report. |
+| `/security-review` | Checks the current branch's changes for vulnerabilities | Diff-scoped and security only. |
+| `/debug` | Troubleshoots a Claude Code session | Not about your code's debt. |
+| `/batch` | Splits a large change into parallel units of work | Makes changes, not findings. Useful *after* an audit, to work through what it found. |
 
 What this skill adds:
 
 - **Whole-repo scope** across the nine dimensions that actually matter for debt: architectural decay, consistency rot, type & contract debt, test debt, dep & config debt, performance & resource hygiene, error handling & observability, security hygiene, and documentation drift.
-- **Multi-tool grounding.** Detects the stack and runs the right tools — `npm audit`, `knip`, `madge`, `depcheck` for TS/JS; `pip-audit`, `ruff`, `vulture`, `pydeps` for Python; `cargo audit`, `cargo udeps`, `cargo machete` for Rust; `govulncheck`, `staticcheck`, `golangci-lint` for Go — and folds the findings into the report.
-- **Subagent dispatch for large repos.** For codebases over ~50k LOC, the protocol parallelizes across modules so the main agent doesn't run out of context window before Phase 3.
+- **Multi-tool grounding.** Uses your project's own linters and type checker first, then fills gaps: `npm audit`, `knip`, `madge` for TS/JS; `pip-audit`, `ruff`, `vulture`, `deptry`, `pydeps` for Python; `cargo audit`, `cargo machete`, `clippy` for Rust; `govulncheck`, `staticcheck`, `golangci-lint` for Go. Tool output is treated as a lead to check, not a finding.
+- **Subagents only when they help.** If the code doesn't fit in one context, modules are audited in parallel, while cross-module problems stay with the main agent, which re-opens the cited code behind serious findings.
 - **Persistent, citable artifact.** `TECH_DEBT_AUDIT.md` lives in your repo. You can commit it, review it in PRs, link to specific findings.
-- **Repeat-run mode.** On subsequent runs, resolved findings are marked `RESOLVED`, stale ones are updated, and new ones are tagged `NEW`. The audit becomes a living document.
+- **Repeat-run mode.** The report records the commit it audited. Later runs re-check every open finding, keep IDs stable, mark fixed ones `RESOLVED`, and tag new ones `NEW`.
 
 ## Installation
 
@@ -59,11 +60,9 @@ Project-only install (just this repo):
 mkdir -p .claude/skills/tech-debt-audit && curl -o .claude/skills/tech-debt-audit/SKILL.md https://raw.githubusercontent.com/ksimback/tech-debt-skill/main/SKILL.md
 ```
 
-Verify it's available:
+Start `claude`, type `/tech`, and look for `/tech-debt-audit` in the menu. If a session was already open, run `/reload-skills` first.
 
-```bash
-claude --print "/skills" | grep tech-debt-audit
-```
+To update later, run the same `curl` command again.
 
 ## Usage
 
@@ -73,13 +72,23 @@ In Claude Code, in the repo you want audited:
 /tech-debt-audit
 ```
 
-That's it. Output goes to `TECH_DEBT_AUDIT.md` in the repo root. First run takes 5–20 minutes depending on repo size. Subsequent runs in repeat-run mode are faster because the existing audit is used as a baseline.
+That's it. Output goes to `TECH_DEBT_AUDIT.md` in the repo root. The audit changes nothing else in your repo.
+
+Before you commit the report to a public repo, read it: it can describe unfixed vulnerabilities.
 
 To audit only a specific subtree (useful for very large monorepos):
 
 ```
 /tech-debt-audit src/payments
 ```
+
+### Model and effort
+
+The skill doesn't pin a model or effort level; it uses your session's. An audit rewards depth, so consider raising effort with `/effort high` first. On some models the default is `medium`.
+
+For a very large monorepo, you can ask for a [dynamic workflow](https://code.claude.com/docs/en/workflows), which coordinates many agents: `/tech-debt-audit use a workflow, one agent per package`. It uses many more tokens.
+
+### Steering it
 
 To get a mid-audit course correction (recommended on first run for any new codebase), interrupt after Phase 1 with:
 
@@ -92,8 +101,8 @@ The best findings often come from things the prompt didn't anticipate.
 Three phases:
 
 1. **Orient** — read the manifest, map the structure, analyze `git log` for churn, identify the largest and most-modified files (their intersection is where debt usually hides), write a mental model.
-2. **Audit** — sweep across nine dimensions using `rg`, `ast-grep`, and language-native tooling. Cite `file:line` on every finding.
-3. **Deliverable** — write `TECH_DEBT_AUDIT.md` with executive summary, mental model, findings table, top-5 priorities, quick wins, the "looks bad but is fine" section, and open questions.
+2. **Audit** — sweep across nine dimensions with search and language-native tooling, noting every candidate, including unsure ones.
+3. **Report** — filter and rank the candidates against defined severity levels, then write `TECH_DEBT_AUDIT.md` with executive summary, mental model, findings table, top-5 priorities, quick wins, the "looks bad but is fine" section, and open questions.
 
 The full protocol is in [`SKILL.md`](./SKILL.md).
 
@@ -133,9 +142,9 @@ The full protocol is in [`SKILL.md`](./SKILL.md).
 The skill is designed to be forked and adapted. Common modifications:
 
 - **Add domain-specific dimensions.** The nine in Phase 2 are a starting point. Frontend repos can add accessibility; ML repos can add eval drift; LLM apps can add prompt versioning and tool-call cost; infra can add IaC drift.
-- **Tune severity thresholds.** If your codebase has a higher baseline (e.g., god files defined as >800 LOC instead of >500), edit the dimension definitions directly.
-- **Override per project.** A `.claude/skills/tech-debt-audit/SKILL.md` in a specific repo overrides the global one. Useful when one project needs custom dimensions the others don't.
-- **Split into supporting files.** As `SKILL.md` grows, extract sections into sibling files (`severity-rubric.md`, `stack-tooling.md`) and reference them. Claude Code lazy-loads supporting files, keeping the main protocol tight.
+- **Tune severity thresholds.** If your codebase has a higher baseline or a different idea of what "High" means, edit the severity definitions in Phase 3.
+- **Override per project.** Copy the skill into the repo under a different name, changing both the directory (`.claude/skills/payments-debt-audit/`) and the `name` field. With the same name, your personal copy in `~/.claude/skills/` wins over the project's.
+- **Split into supporting files.** If your version grows, move sections into sibling files (`stack-tooling.md`) and link to them from `SKILL.md`. Claude reads them only when needed.
 
 ## Limitations
 
@@ -145,7 +154,7 @@ It won't catch business-logic bugs. Those require domain knowledge the model doe
 
 It can't perfectly distinguish intentional simplicity from accidental simplicity. The "open questions" section exists for exactly this reason — when the skill is unsure, it asks rather than asserting.
 
-For very large repos (>200k LOC), even subagent dispatch can produce shallow results. Scope to a module or run section-by-section.
+On very large repos, a single run can be shallow even with subagents. Scope it to one directory at a time.
 
 ## Contributing
 
